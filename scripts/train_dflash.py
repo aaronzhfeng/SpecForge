@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import random
 import shutil
 import time
 import warnings
@@ -14,7 +15,20 @@ from typing import Optional, Tuple
 
 import torch
 import torch.distributed as dist
-from accelerate.utils import set_seed
+try:
+    from accelerate.utils import set_seed
+except ImportError:
+    def set_seed(seed: int) -> None:
+        random.seed(seed)
+        try:
+            import numpy as np
+
+            np.random.seed(seed)
+        except ImportError:
+            pass
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import MixedPrecision, ShardingStrategy, StateDictType
 from torch.utils.data import DataLoader
@@ -451,6 +465,19 @@ def main():
         device="cuda",
         trust_remote_code=args.trust_remote_code,
     )
+    target_vocab_size = target_components.embed_tokens.num_embeddings
+    if mask_token_id < 0 or mask_token_id >= target_vocab_size:
+        raise ValueError(
+            f"mask_token_id={mask_token_id} is outside target embedding vocab "
+            f"size {target_vocab_size}."
+        )
+    tokenizer_vocab_size = len(tokenizer)
+    if tokenizer.mask_token_id is None and mask_token_id >= tokenizer_vocab_size:
+        print_on_rank0(
+            "Tokenizer has no mask token; using reserved config mask_token_id "
+            f"{mask_token_id}. Evidence: tokenizer length={tokenizer_vocab_size}, "
+            f"target embedding rows={target_vocab_size}."
+        )
 
     dflash_model = OnlineDFlashModel(
         draft_model=draft_model,
@@ -534,6 +561,15 @@ def main():
                 hidden_states=hidden_states,
                 loss_mask=loss_mask,
             )
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    f"Non-finite training loss at global_step={global_step}: "
+                    f"{loss.detach().float().item()}"
+                )
+            if global_step == 100:
+                print_on_rank0(
+                    f"NaN check step 100 passed: loss={loss.detach().float().item():.6f}"
+                )
 
             (loss / args.accumulation_steps).backward()
 

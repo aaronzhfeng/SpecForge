@@ -3,9 +3,11 @@ from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
-from yunchang.globals import PROCESS_GROUP, set_seq_parallel_pg
 
 from specforge.utils import print_with_rank
+
+PROCESS_GROUP = None
+set_seq_parallel_pg = None
 
 _DEVICE_MESH = None
 _TP_DEVICE_MESH = None
@@ -16,6 +18,16 @@ _DRAFT_DP_GROUP = None
 _DRAFT_SP_GROUP = None
 _SP_ULYSSES_GROUP = None
 _SP_RING_GROUP = None
+
+
+def _load_yunchang():
+    global PROCESS_GROUP, set_seq_parallel_pg
+    if PROCESS_GROUP is None or set_seq_parallel_pg is None:
+        from yunchang.globals import PROCESS_GROUP as yunchang_process_group
+        from yunchang.globals import set_seq_parallel_pg as yunchang_set_seq_parallel_pg
+
+        PROCESS_GROUP = yunchang_process_group
+        set_seq_parallel_pg = yunchang_set_seq_parallel_pg
 
 
 def get_tp_group():
@@ -97,14 +109,19 @@ def init_distributed(
         (draft_dp_size, sp_ulysses_size * sp_ring_size),
         mesh_dim_names=("draft_dp", "sp"),
     )
-    set_seq_parallel_pg(sp_ulysses_size, sp_ring_size, dist.get_rank(), world_size)
+    if sp_ulysses_size == 1 and sp_ring_size == 1:
+        sp_ulysses_group = dist.new_group(ranks=list(range(world_size)))
+        sp_ring_group = dist.new_group(ranks=list(range(world_size)))
+    else:
+        _load_yunchang()
+        set_seq_parallel_pg(sp_ulysses_size, sp_ring_size, dist.get_rank(), world_size)
+        sp_ulysses_group = PROCESS_GROUP.ULYSSES_PG
+        sp_ring_group = PROCESS_GROUP.RING_PG
 
     print_with_rank(f"device mesh: {device_mesh}")
     tp_group = device_mesh.get_group("tp")
     dp_group = device_mesh.get_group("dp")
 
-    sp_ulysses_group = PROCESS_GROUP.ULYSSES_PG
-    sp_ring_group = PROCESS_GROUP.RING_PG
     # we need to create a 1D submesh
     tp_device_mesh = dist.DeviceMesh.from_group(tp_group, device_type="cuda")
 
@@ -120,15 +137,33 @@ def init_distributed(
     _DP_DEVICE_MESH = dist.DeviceMesh.from_group(dp_group, device_type="cuda")
 
 
+def _destroy_group_if_valid(group):
+    if group is None:
+        return
+    try:
+        dist.destroy_process_group(group)
+    except ValueError:
+        # DeviceMesh can share or pre-release groups during teardown on single-rank jobs.
+        pass
+
+
 def destroy_distributed():
-    global _TP_GROUP, _DP_GROUP, _SP_ULYSSES_GROUP, _SP_RING_GROUP, _DRAFT_DP_GROUP
-    dist.destroy_process_group(_TP_GROUP)
-    dist.destroy_process_group(_DP_GROUP)
-    dist.destroy_process_group(_SP_ULYSSES_GROUP)
-    dist.destroy_process_group(_SP_RING_GROUP)
-    dist.destroy_process_group(_DRAFT_DP_GROUP)
-    dist.destroy_process_group(_DRAFT_SP_GROUP)
-    dist.destroy_process_group()
+    global _TP_GROUP, _DP_GROUP, _SP_ULYSSES_GROUP, _SP_RING_GROUP, _DRAFT_DP_GROUP, _DRAFT_SP_GROUP
+    if not dist.is_initialized():
+        return
+    for group in (
+        _TP_GROUP,
+        _DP_GROUP,
+        _SP_ULYSSES_GROUP,
+        _SP_RING_GROUP,
+        _DRAFT_DP_GROUP,
+        _DRAFT_SP_GROUP,
+    ):
+        _destroy_group_if_valid(group)
+    try:
+        dist.destroy_process_group()
+    except ValueError:
+        pass
 
 
 def shard_tensor(
