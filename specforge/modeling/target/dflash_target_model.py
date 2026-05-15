@@ -112,9 +112,13 @@ class SGLangDFlashTargetModel(DFlashTargetModel):
 
     def set_capture_layers(self, layer_ids: List[int]) -> None:
         super().set_capture_layers(layer_ids)
-        if hasattr(self.model_runner.model, "set_eagle3_layers_to_capture"):
-            self.model_runner.model.set_eagle3_layers_to_capture(layer_ids)
-            print(self.model_runner.model.model.layers_to_capture)
+        setter = getattr(self.model_runner.model, "set_dflash_layers_to_capture", None)
+        if setter is None:
+            raise RuntimeError(
+                "SGLang target does not expose set_dflash_layers_to_capture; "
+                "DFlash training would otherwise silently capture the wrong layers."
+            )
+        setter(layer_ids)
 
     @torch.no_grad
     def _extend(self, reqs):

@@ -3,6 +3,7 @@
 """DFlash Training Script."""
 
 import argparse
+import json
 import logging
 import math
 import os
@@ -338,6 +339,24 @@ def record_metrics(
 
     tracker.log(logdict, step=global_step)
 
+    if dist.get_rank() == 0:
+        metrics_path = os.path.join(args.output_dir, "metrics.jsonl")
+        os.makedirs(args.output_dir, exist_ok=True)
+        with open(metrics_path, "a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "mode": mode,
+                        "step": global_step,
+                        "loss": loss,
+                        "accuracy": accuracy,
+                        "lr": logdict.get("train/lr"),
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+
 
 def main():
 
@@ -396,15 +415,21 @@ def main():
                 f"step {resume_state['global_step']}"
             )
 
-    tokenizer = AutoTokenizer.from_pretrained(args.target_model_path)
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.target_model_path, trust_remote_code=args.trust_remote_code
+    )
 
     if args.mask_token_id is not None:
         mask_token_id = args.mask_token_id
+    elif draft_model.mask_token_id is not None:
+        mask_token_id = draft_model.mask_token_id
     elif tokenizer.mask_token_id is not None:
         mask_token_id = tokenizer.mask_token_id
     else:
-        tokenizer.add_special_tokens({"mask_token": "<|MASK|>"})
-        mask_token_id = tokenizer.mask_token_id
+        raise ValueError(
+            "No mask token id was provided by --mask-token-id, draft config, "
+            "or tokenizer. Add an explicit dflash_config.mask_token_id before training."
+        )
     print_on_rank0(f"Using mask_token_id: {mask_token_id}")
 
     draft_model.mask_token_id = mask_token_id
